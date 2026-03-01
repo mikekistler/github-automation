@@ -1,0 +1,128 @@
+name: Set Project Review Date
+
+on:
+  schedule:
+    - cron: "*/15 * * * *" # Every 15 minutes
+  workflow_dispatch: # Allow manual triggers
+
+jobs:
+  set-review-dates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process project items without Review Date
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.PROJECT_PAT }}
+          script: |
+            const org = 'Azure';
+            const projectNumber = 196;
+
+            // Get project ID and fields
+            const projectData = await github.graphql(`
+              query($org: String!, $number: Int!) {
+                organization(login: $org) {
+                  projectV2(number: $number) {
+                    id
+                    fields(first: 30) {
+                      nodes {
+                        ... on ProjectV2Field {
+                          id
+                          name
+                          dataType
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, { org, number: projectNumber });
+
+            const project = projectData.organization.projectV2;
+            const reviewDateField = project.fields.nodes.find(f => f.name === 'Review Date');
+            if (!reviewDateField) {
+              core.setFailed('Review Date field not found in project');
+              return;
+            }
+
+            // Paginate through project items
+            let hasNextPage = true;
+            let cursor = null;
+            let updatedCount = 0;
+
+            while (hasNextPage) {
+              const itemsData = await github.graphql(`
+                query($projectId: ID!, $cursor: String) {
+                  node(id: $projectId) {
+                    ... on ProjectV2 {
+                      items(first: 50, after: $cursor) {
+                        pageInfo {
+                          hasNextPage
+                          endCursor
+                        }
+                        nodes {
+                          id
+                          fieldValueByName(name: "Review Date") {
+                            ... on ProjectV2ItemFieldDateValue {
+                              date
+                            }
+                          }
+                          content {
+                            ... on Issue {
+                              body
+                              number
+                              repository {
+                                nameWithOwner
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              `, { projectId: project.id, cursor });
+
+              const items = itemsData.node.items;
+
+              for (const item of items.nodes) {
+                // Skip if Review Date is already set
+                if (item.fieldValueByName?.date) continue;
+
+                // Skip if content is not an issue or has no body
+                if (!item.content?.body) continue;
+
+                // Parse "Review Date: MM/DD/YYYY ..." from issue body
+                const match = item.content.body.match(/Review Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+                if (!match) continue;
+
+                const [, month, day, year] = match;
+                const isoDate = `${year}-${month}-${day}`;
+
+                core.info(`Setting Review Date ${isoDate} for ${item.content.repository.nameWithOwner}#${item.content.number}`);
+
+                await github.graphql(`
+                  mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $date: Date!) {
+                    updateProjectV2ItemFieldValue(input: {
+                      projectId: $projectId
+                      itemId: $itemId
+                      fieldId: $fieldId
+                      value: { date: $date }
+                    }) {
+                      projectV2Item { id }
+                    }
+                  }
+                `, {
+                  projectId: project.id,
+                  itemId: item.id,
+                  fieldId: reviewDateField.id,
+                  date: isoDate
+                });
+
+                updatedCount++;
+              }
+
+              hasNextPage = items.pageInfo.hasNextPage;
+              cursor = items.pageInfo.endCursor;
+            }
+
+            core.info(`Done. Updated ${updatedCount} item(s).`);
